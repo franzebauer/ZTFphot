@@ -386,25 +386,6 @@ def calib_catalog(ref_catalog, input_catalog, output_catalog, img_kind, vet_cata
             if k == 1:
                 _dm_st2 = (diff - fit).copy()
 
-            # Per-bin RMS for error estimation (7 bins, 14–20 mag)
-            _bin_edges   = [14, 15.5, 17, 17.5, 18, 18.5, 19, 19.5]
-            rms_per_bin        = []
-            median_mag_per_bin = []
-            for _lo, _hi in zip(_bin_edges[:-1], _bin_edges[1:]):
-                _bm = (maginst >= _lo) & (maginst < _hi)
-                if _bm.sum() < 2:
-                    continue
-                _d = diff[_bm]; _f = fit[_bm]
-                _res = np.abs(_d - _f)
-                _rms = np.sum((_d - _f)**2) / _bm.sum()
-                if _rms == 0:
-                    continue
-                _l = (_res / _rms**0.5) <= 5
-                if _l.sum() > 1:
-                    rms_per_bin.append(
-                        np.sqrt(np.sum((_d[_l] - np.mean(_d[_l]))**2) / (_l.sum() - 1)))
-                    median_mag_per_bin.append(float(np.median(maginst[_bm][_l])))
-
             Q_cal[k] = magQi[k] - final_fit
 
             # ── Step 3: 2-D polynomial spatial correction ───────────────────
@@ -446,6 +427,28 @@ def calib_catalog(ref_catalog, input_catalog, output_catalog, img_kind, vet_cata
                     print(f"  Warning: flatfield apply failed k={k}: {_fe}")
                 Q_cal[k] = Q_cal[k] - _ff_corr
             # ── end flatfield correction ────────────────────────────────────
+
+            # Per-bin RMS for the error floor (7 bins, 14–19.5 mag), from the calibrator
+            # residuals after ALL corrections (linear ZP, 2-D polynomial, flatfield).
+            # Taken before the spatial steps it would include the zero-point gradients
+            # they remove: epochs with a gradient got floors 4-5x the true scatter.
+            _res_final   = _dm_for_poly - _poly_fitted - _ff_at_c
+            _bin_edges   = [14, 15.5, 17, 17.5, 18, 18.5, 19, 19.5]
+            rms_per_bin        = []
+            median_mag_per_bin = []
+            for _lo, _hi in zip(_bin_edges[:-1], _bin_edges[1:]):
+                _bm = (maginst >= _lo) & (maginst < _hi)
+                if _bm.sum() < 2:
+                    continue
+                _r   = _res_final[_bm]
+                _rms = np.sum(_r**2) / _bm.sum()
+                if _rms == 0:
+                    continue
+                _l = (np.abs(_r) / _rms**0.5) <= 5
+                if _l.sum() > 1:
+                    rms_per_bin.append(
+                        np.sqrt(np.sum((_r[_l] - np.mean(_r[_l]))**2) / (_l.sum() - 1)))
+                    median_mag_per_bin.append(float(np.median(maginst[_bm][_l])))
 
             # ── Flux steps 1–4: same ZP/poly/flatfield corrections, applied
             # multiplicatively (sign-preserving) so FLUX_k_TOT_AB is calibrated
