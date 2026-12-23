@@ -210,9 +210,10 @@ def _assoc_entries(ref_csv: Path):
 
 
 def _target_row(ref_csv: Path, target_ra, target_dec, match_radius):
-    """(matched, injected row): whether a real reference source lies within
-    match_radius of the target, and otherwise the 0-based row of the target's injected
-    entry (None if the catalog has none — the catalog step was not run for it)."""
+    """(matched, row): whether a real reference source lies within match_radius of
+    the target, and the 0-based catalog row that stands for the target — the nearest
+    such real source when matched, otherwise the target's injected entry (None if the
+    catalog has none — the catalog step was not run for it)."""
     import pandas as pd
     ref = _ref_positions(str(ref_csv), Path(ref_csv).stat().st_mtime)
     ra = pd.to_numeric(ref["ALPHAWIN_J2000"], errors="coerce").to_numpy(float)
@@ -222,8 +223,9 @@ def _target_row(ref_csv: Path, target_ra, target_dec, match_radius):
     dra = (((ra - target_ra) + 180.0) % 360.0 - 180.0) * np.cos(np.radians(target_dec))
     sep = np.nan_to_num(np.hypot(dra, dec - target_dec) * 3600.0, nan=np.inf)
     inj = ~np.isfinite(cls)
-    if (sep[~inj] < match_radius).any():
-        return True, None
+    real = np.where(~inj & (sep < match_radius))[0]
+    if len(real):
+        return True, int(real[np.argmin(sep[real])])
     j = np.where(inj & (sep < match_radius))[0]
     return False, (int(j[np.argmin(sep[j])]) if len(j) else None)
 
@@ -366,12 +368,14 @@ def _measure(ep: _Epoch, out_cat: Path, ref_csv: Path, sexcat_path, assoc_radius
         good[on] = np.asarray(t["aperture_sum"]) > 0.5 * np.asarray(t["aperture_sum_err"]) ** 2
 
     # Target fate (read by run_pipeline's target status): matched = has a reference
-    # source; in_frame / painted for its injected catalog entry
+    # source; in_frame / painted for the catalog row that stands for the target
+    # (that reference source, or the injected entry)
     fate = None
     if target_ra is not None and target_dec is not None and sexcat_path is None:
         matched, j = _target_row(ref_csv, target_ra, target_dec, match_radius)
         fate = {"matched": matched, "in_frame": bool(j is not None and on[j]),
-                "painted": bool(j is not None and good[j])}
+                "painted": bool(j is not None and good[j]),
+                "v": 2}  # v2: in_frame/painted also recorded for a matched target
 
     idx, ra, dec, x, y = idx[good], ra[good], dec[good], x[good], y[good]
     radii = _aperture_radii()
@@ -493,8 +497,10 @@ def _run(base_dir: Path, quadrants: list[dict], *, ref: bool, sci: bool, workers
         # the REFCAT card are kept unless this run's target is an injected entry (older
         # versions appended it as a temporary row N+1).
         ref_card = _ref_fingerprint(ref_csv)
-        tgt_injected = (target_ra is not None and target_dec is not None
-                        and _target_row(ref_csv, target_ra, target_dec, match_radius)[1] is not None)
+        tgt_injected = False
+        if target_ra is not None and target_dec is not None:
+            _m, _j = _target_row(ref_csv, target_ra, target_dec, match_radius)
+            tgt_injected = not _m and _j is not None
 
         def _stale(out):
             if force or not catalog_ok(out):

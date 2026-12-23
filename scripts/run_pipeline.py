@@ -83,7 +83,7 @@ def _write_target_status(base_dir, quadrants, target_ra, target_dec, match_radiu
     step (survives --purge-batch), then upgrades to OK from the final light curve."""
     import json, numpy as np, pandas as pd
 
-    matched = False
+    matched = has_frame_info = False
     n_in_frame = n_painted = n_epochs = 0
     for q in quadrants:
         tag = f"{q['field']:06d}_{q['filtercode']}_c{q['ccdid']:02d}_q{q['qid']}"
@@ -95,6 +95,9 @@ def _write_target_status(base_dir, quadrants, target_ra, target_dec, match_radiu
                 continue
             n_epochs   += 1
             matched     = matched or bool(d.get("matched"))
+            # fates before v2 (2026-12-14) recorded in_frame/painted only for an injected
+            # target (always False for a matched one)
+            has_frame_info = has_frame_info or not d.get("matched") or d.get("v", 1) >= 2
             n_in_frame += int(bool(d.get("in_frame")))
             n_painted  += int(bool(d.get("painted")))
 
@@ -145,9 +148,12 @@ def _write_target_status(base_dir, quadrants, target_ra, target_dec, match_radiu
     if found and not tgt_has_ref:
                            reason = "LACKS_REFIMG_DETECTION"  # has flux, but no reference source
     elif found:            reason = "OK"
-    elif matched:          reason = "MATCHED_NEIGHBOR"
-    elif n_painted > 0:    reason = "NOT_RECOVERED"   # painted but no measurement produced
-    elif n_in_frame > 0:   reason = "ON_MASK"
+    # painted but no measurement produced: for a target matched to a reference source
+    # that source was measurable yet is not in the light curve
+    elif n_painted > 0:    reason = "MATCHED_NEIGHBOR" if matched else "NOT_RECOVERED"
+    elif n_in_frame > 0:   reason = "ON_MASK"         # matched or not: masked every epoch
+    elif matched and not has_frame_info:
+                           reason = "MATCHED_NEIGHBOR"  # TargetStatus from older versions
     elif n_epochs > 0:     reason = "OUTSIDE_FOOTPRINT"
     else:                  reason = "NO_EPOCHS"
 

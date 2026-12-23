@@ -538,10 +538,10 @@ For a `--ra/--dec` run the pipeline records **why** the target did or did not ge
 | Reason | Meaning |
 |--------|---------|
 | `OK` | target has a light curve — ≥1 finite **flux** measurement, **positive or negative** (a fainter-than-reference detection is still a detection; difference photometry is bipolar) — *and* has a reference detection |
-| `LACKS_REFIMG_DETECTION` | has a flux light curve but **no reference source** (`target_ref_mag` = NaN) — `FLUX_4_TOT_uJy` is bipolar *difference* flux, not total; check for blends (see [§2](#2-target_sep_arcsec--target_ref_mag-metadata-in-the-parquet)) |
-| `MATCHED_NEIGHBOR` | within `--target-match-radius` of a catalog source (photometered as that source) |
+| `LACKS_REFIMG_DETECTION` | has a flux light curve but **no reference flux** (`MAG_4_REF` > 90: injected and not measurable on the reference image, e.g. saturated) — `FLUX_4_TOT_uJy` is bipolar *difference* flux, not total; check for blends (see [§2](#2-target_sep_arcsec--target_ref_mag-metadata-in-the-parquet)) |
+| `MATCHED_NEIGHBOR` | within `--target-match-radius` of a catalog source (photometered as that source), which was measurable in ≥1 epoch but did not reach the light curve. Runs whose `TargetStatus/` predates 2026-12-14 report any matched target without a light curve here, masked or not |
 | `NOT_RECOVERED` | measurable (in frame, unmasked) in ≥1 epoch but no row reached the light curve |
-| `ON_MASK` | in-frame but never measurable — `_valid_frac ≤ 0.5` every epoch (target pixel persistently masked) |
+| `ON_MASK` | in-frame but never measurable — `_valid_frac ≤ 0.5` every epoch (target pixel persistently masked); applies to a target matched to a reference source as well as to an injected one |
 | `OUTSIDE_FOOTPRINT` | never in-frame in any epoch |
 | `NO_EPOCHS` | no epochs were measured |
 | `IRSA_EMPTY` | the IRSA lookup returned no epochs for the position: no ZTF coverage, or an IRSA-side problem (the empty answer is not cached; re-run to query again — a target that stays `IRSA_EMPTY` is most likely not covered). An IRSA error page that persists through the retries is a pipeline failure instead (`PIPELINE_FAILED` in batch runs) |
