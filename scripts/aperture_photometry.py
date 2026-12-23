@@ -183,11 +183,11 @@ def _catalog_card(path: Path, key: str):
 @functools.lru_cache(maxsize=4)
 def _ref_positions(ref_csv: str, mtime: float):
     """Reference catalog read once per worker process (the same file for every epoch):
-    positions, and the 4 px reference magnitude (> 90: injected source)."""
+    positions, and CLASS_STAR (NaN: injected source)."""
     import pandas as pd
     cols = pd.read_csv(ref_csv, nrows=0).columns
     return pd.read_csv(ref_csv, usecols=["ALPHAWIN_J2000", "DELTAWIN_J2000"]
-                       + (["MAG_APER_4px"] if "MAG_APER_4px" in cols else []))
+                       + (["CLASS_STAR"] if "CLASS_STAR" in cols else []))
 
 
 def _ref_fingerprint(ref_csv: Path) -> str:
@@ -217,11 +217,11 @@ def _target_row(ref_csv: Path, target_ra, target_dec, match_radius):
     ref = _ref_positions(str(ref_csv), Path(ref_csv).stat().st_mtime)
     ra = pd.to_numeric(ref["ALPHAWIN_J2000"], errors="coerce").to_numpy(float)
     dec = pd.to_numeric(ref["DELTAWIN_J2000"], errors="coerce").to_numpy(float)
-    mag = (pd.to_numeric(ref["MAG_APER_4px"], errors="coerce").to_numpy(float)
-           if "MAG_APER_4px" in ref else np.zeros(len(ref)))
+    cls = (pd.to_numeric(ref["CLASS_STAR"], errors="coerce").to_numpy(float)
+           if "CLASS_STAR" in ref else np.zeros(len(ref)))
     dra = (((ra - target_ra) + 180.0) % 360.0 - 180.0) * np.cos(np.radians(target_dec))
     sep = np.nan_to_num(np.hypot(dra, dec - target_dec) * 3600.0, nan=np.inf)
-    inj = mag > 90
+    inj = ~np.isfinite(cls)
     if (sep[~inj] < match_radius).any():
         return True, None
     j = np.where(inj & (sep < match_radius))[0]

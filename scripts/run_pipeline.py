@@ -74,8 +74,9 @@ def _write_target_status(base_dir, quadrants, target_ra, target_dec, match_radiu
 
     OK means the target has a light curve, i.e. at least one finite FLUX measurement —
     positive OR negative (a fainter-than-reference detection is still a detection).
-    LACKS_REFIMG_DETECTION is OK but with no reference source (MAG_4_REF > 90), so its
-    FLUX_4_TOT_uJy is bipolar *difference* flux, not total — treat with care (blends).
+    LACKS_REFIMG_DETECTION is OK but with no reference flux (MAG_4_REF > 90: injected and
+    not measurable on the reference image, e.g. saturated), so its FLUX_4_TOT_uJy is
+    bipolar *difference* flux, not total — treat with care (blends).
     NOT_RECOVERED means it was measurable ("painted": in frame, unmasked) in >= 1 epoch
     but no row reached the light curve.
     Aggregates the per-epoch target fate written under TargetStatus/ by the photometry
@@ -98,8 +99,8 @@ def _write_target_status(base_dir, quadrants, target_ra, target_dec, match_radiu
             n_painted  += int(bool(d.get("painted")))
 
     # OK if the target (real neighbour or injected catalog entry) is in a light curve.
-    # Also record whether the target has a reference-image detection in any quadrant: a
-    # MAG_4_REF NaN or > 90 (injected) means no reference source, so FLUX_4_TOT_uJy is
+    # Also record whether the target has a reference flux in any quadrant: a MAG_4_REF
+    # NaN or > 90 (injected, not measurable on refimg) means none, so FLUX_4_TOT_uJy is
     # the (bipolar) *difference* flux, not a total — the user must treat it accordingly
     # (and watch for blends). All quadrants are checked.
     found = False
@@ -211,8 +212,9 @@ def _inject_targets_into_quadrants(base_dir: Path, quadrants: list[dict],
     """Augment each quadrant's reference catalog with the given transient sources
     that (a) lie inside the quadrant footprint and (b) are not already within
     match_radius of a reference source. Writes non-destructive *_refsexcat_augmented.fits;
-    make_catalog prefers it automatically. Injected sources carry the
-    reference-mag sentinel (MAG_APER=99 → MAG_4_REF > 90 in the light curves)."""
+    make_catalog prefers it automatically. Injected sources carry CLASS_STAR = NaN
+    and their aperture magnitudes measured on the quadrant's refimg (MAG_APER = 99 →
+    MAG_4_REF > 90 where it gives no measurement, e.g. saturated)."""
     from transient_catalog import augment_sexcat
 
     logger.info(f"inject-targets: {len(transients)} candidate source(s)")
@@ -233,6 +235,7 @@ def _inject_targets_into_quadrants(base_dir: Path, quadrants: list[dict],
             output_path=refcat.with_name(refcat.stem + "_augmented.fits"),
             match_radius_arcsec=match_radius,
             footprint_filter=True,
+            ref_img_path=refimg if refimg.exists() else None,
         )
         n_quad += 1
     logger.info(f"inject-targets: augmented {n_quad} quadrant catalog(s)")
@@ -316,8 +319,8 @@ def _warn_target_coverage(base_dir: Path, quadrants: list[dict],
         ra  = pd.to_numeric(ref[ra_col],  errors='coerce').values
         dec = pd.to_numeric(ref[dec_col], errors='coerce').values
         ok  = np.isfinite(ra) & np.isfinite(dec)
-        if 'MAG_APER_4px' in ref.columns:            # real sources only, not injected ones
-            ok &= ~(pd.to_numeric(ref['MAG_APER_4px'], errors='coerce').values > 90)
+        if 'CLASS_STAR' in ref.columns:              # real sources only, not injected ones
+            ok &= np.isfinite(pd.to_numeric(ref['CLASS_STAR'], errors='coerce').values)
         if not ok.any():
             logger.warning(f"  {tag}: ref catalog empty — target coverage unknown")
             continue
@@ -828,7 +831,9 @@ def main() -> None:
                         "inside each quadrant footprint and farther than "
                         "--target-match-radius from any reference source are added to a "
                         "non-destructive augmented catalog that the photometry then uses. "
-                        "Injected sources carry MAG_4_REF > 90 in the light curves.")
+                        "Injected sources carry CLASS_STAR_OBJ = NaN in the light curves, "
+                        "and a reference magnitude measured on the reference image "
+                        "(MAG_4_REF > 90 where it cannot be measured).")
     p.add_argument("--grabTNSobjs",          action="store_true",
                    help="Inject real transients from the TNS public bulk catalog that "
                         "overlap the processed quadrants (footprint-filtered per "

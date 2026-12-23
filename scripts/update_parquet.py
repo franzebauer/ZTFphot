@@ -260,8 +260,8 @@ def _complete_catalog(dc, base: Path, q, positions: np.ndarray, target, match_ra
     parquet (reference positions `positions`) it lacks, so no source loses its light
     curve: one in IRSA's refsexcat (removed by make_catalog's selection) with its
     reference photometry; otherwise (injected in the original run) as an injected
-    entry, as transient_catalog writes them (99 mag sentinel; FLAG_SE_REF = 1 with a
-    reference neighbour within 3"). The --ra/--dec target is not added here: it is
+    entry, as transient_catalog writes them (CLASS_STAR NaN, MAG_APER measured on the
+    refimg, else 99; FLAG_SE_REF = 1 with a reference neighbour within 3"). The --ra/--dec target is not added here: it is
     injected like the pipeline's catalog step does (before make_catalog). Returns (from refsexcat, injected)."""
     from astropy.coordinates import SkyCoord
     from astropy.io import fits
@@ -291,12 +291,22 @@ def _complete_catalog(dc, base: Path, q, positions: np.ndarray, target, match_ra
                      **{f"MAG_APER_{px}": r["MAG_APER"][i] for i, px in enumerate(("3px", "4px", "6px", "10px"), 1)},
                      **{f"MAGERR_APER_{px}": r["MAGERR_APER"][i] for i, px in enumerate(("3px", "4px", "6px", "10px"), 1)}})
     n_raw = len(rows)
-    for c in sc[~in_raw]:
-        rows.append({"CLASS_STAR": 0.0, "ALPHAWIN_J2000": c.ra.deg, "DELTAWIN_J2000": c.dec.deg,
+    inj = sc[~in_raw]
+    m_inj = e_inj = np.full((len(inj), np.asarray(raw["MAG_APER"]).shape[1]), 99.0)
+    refimg = dc.ref_local_path(base, *q, "refimg.fits")
+    if len(inj) and refimg.exists():
+        from transient_catalog import measure_on_reference
+        try:
+            m_inj, e_inj, _ = measure_on_reference(refimg, raw, inj.ra.deg, inj.dec.deg)
+        except Exception as exc:
+            logger.warning(f"  {tag}: reference photometry failed ({exc}) — "
+                           f"injected sources keep MAG_APER = 99")
+    for i_c, c in enumerate(inj):
+        rows.append({"CLASS_STAR": np.nan, "ALPHAWIN_J2000": c.ra.deg, "DELTAWIN_J2000": c.dec.deg,
                      "MAG_AUTO": 99.0, "MAGERR_AUTO": 99.0,
                      "FLAG_SE_REF": int(len(ref) > 0 and c.separation(rc).arcsec.min() < 3.0),
-                     **{f"MAG_APER_{px}": 99.0 for px in ("3px", "4px", "6px", "10px")},
-                     **{f"MAGERR_APER_{px}": 99.0 for px in ("3px", "4px", "6px", "10px")}})
+                     **{f"MAG_APER_{px}": float(m_inj[i_c, i]) for i, px in enumerate(("3px", "4px", "6px", "10px"), 1)},
+                     **{f"MAGERR_APER_{px}": float(e_inj[i_c, i]) for i, px in enumerate(("3px", "4px", "6px", "10px"), 1)}})
     add = pd.DataFrame(rows)
     for c in ("MAGZP_REF", "MAGZPRMS_REF", "INFOBITS_REF"):
         add[c] = ref[c].iloc[0]
@@ -362,9 +372,10 @@ def _write_old_epochs(base: Path, df: pd.DataFrame, sci: bool, refs: dict, ffd_o
             continue
         ref = refs[q]
         ci = rows["_csv"].to_numpy()
-        # injected entries (the target among them) have no reference magnitude
-        is_t = (pd.to_numeric(ref["MAG_APER_4px"], errors="coerce").to_numpy()
-                [np.clip(ci, 0, len(ref) - 1)] > 90)
+        # injected entries (the target among them; CLASS_STAR NaN): the old file
+        # formed their totals without a reference magnitude
+        is_t = ~np.isfinite(pd.to_numeric(ref["CLASS_STAR"], errors="coerce").to_numpy()
+                            [np.clip(ci, 0, len(ref) - 1)])
         q_mag = np.where(is_t, np.nan, ref["q_mag"].to_numpy()[np.clip(ci, 0, len(ref) - 1)])
         f, e = raw_flux(rows, q_mag, is_t, ref)
         # the other aperture slots from their own raw flux (full preset); NaN where the

@@ -20,8 +20,12 @@ This module:
      prefers over refsexcat.fits when building the reference CSV.
 
 Injected sources are marked with:
-  - MAG_AUTO / MAG_APER = 99  (they have no reference-image flux). This surfaces as
-    MAG_4_REF > 90 and FLAGS bit NO_REFERENCE in the light curves.
+  - CLASS_STAR = NaN (CLASS_STAR_OBJ in the light curves) — the one injected marker.
+  - MAG_APER (3, 4, 6, 10 px) measured on the reference image (measure_on_reference,
+    on IRSA's MAG_APER system), so the light curves carry a total flux. Where it
+    cannot be measured (saturated/masked pixels, off the image, flux <= 0) MAG_APER
+    = 99, which surfaces as MAG_4_REF > 90 and FLAGS bit NO_REFERENCE: FLUX is then
+    the difference flux. MAG_AUTO / MAG_BEST are always 99.
   - FLAGS = 1 if a reference neighbour lies within 3 arcsec (neighbour bit), else 0;
     this surfaces as FLAGS bit REF_BLEND in the light curves.
 
@@ -53,8 +57,7 @@ Notes
 -----
 - The augmented catalog is a drop-in replacement for the original refsexcat.fits:
   all existing rows are preserved unchanged; injected rows are appended.
-- Injected rows carry MAG_APER = 99 as their only marker (no extra column); only
-  their positions are used.
+- Injected rows carry CLASS_STAR = NaN as their only marker (no extra column).
 - If a user CSV row already matches a reference catalog source within 1 arcsec,
   it is not injected (the source is already in the catalog).
 """
@@ -306,6 +309,103 @@ def _filter_in_footprint(sources, image_path):
     return kept
 
 
+# refsexcat MAG_APER slots measured here: diameters 3, 4, 6, 10 px (the PHOT_APERTURES
+# that make_catalog reads, MAG_APER[:, 1..4]); slots 0 and 5 stay at the 99 sentinel
+_REF_APER_SLOTS = (1, 2, 3, 4)
+_REF_APER_DIAM = (3.0, 4.0, 6.0, 10.0)
+_REF_MIN_STARS = 20
+
+
+def measure_on_reference(refimg_path: str | Path, refsexcat, ra, dec) -> tuple:
+    """Aperture photometry of positions (ra, dec) on the reference image, on IRSA's
+    refsexcat MAG_APER system: the injected sources' reference magnitudes.
+
+    Apertures of 3, 4, 6, 10 px diameter on refimg minus a 64 px Background2D level
+    (SExtractor estimator; IRSA's refsexcat uses a global background too). Per
+    aperture, the median of (ours - MAG_APER) over the clean refsexcat stars (FLAGS 0,
+    CLASS_STAR > 0.7, 14-19 mag at 4 px) is subtracted, so a measurement matches
+    what IRSA's catalog would list. The error is IRSA's MAGERR_APER at that magnitude
+    (median per 0.25 mag over the FLAGS 0 sources), on the scale of the catalog's
+    other sources. No measurement (99) where the 10 px aperture has a NaN pixel
+    (saturated / masked in the coadd: NaN count = NPIXSAT) or a pixel >= SATURATE, or
+    is off the image, where the flux is <= 0, or with < 20 calibration stars.
+
+    Returns (mag (n, 6), magerr (n, 6), info dict) in refsexcat MAG_APER layout
+    (instrumental, no zero point), 99 where not measured."""
+    from astropy.stats import SigmaClip
+    from astropy.wcs import WCS
+    from photutils.aperture import CircularAperture, aperture_photometry
+    from photutils.background import Background2D, SExtractorBackground
+
+    ra, dec = np.atleast_1d(np.asarray(ra, float)), np.atleast_1d(np.asarray(dec, float))
+    t = refsexcat
+    nslot = np.asarray(t["MAG_APER"]).shape[1]
+    mag = np.full((len(ra), nslot), 99.0)
+    err = np.full((len(ra), nslot), 99.0)
+    info = {"n_stars": 0, "offsets": [np.nan] * 4}
+
+    with fits.open(refimg_path) as hdul:
+        hdr, img = hdul[0].header, hdul[0].data.astype(float)
+    bad = ~np.isfinite(img)
+    if "SATURATE" in hdr:
+        bad |= np.nan_to_num(img, nan=0.0) >= float(hdr["SATURATE"])
+    bkg = Background2D(img, 64, filter_size=3, mask=bad, sigma_clip=SigmaClip(3.0),
+                       bkg_estimator=SExtractorBackground()).background
+    sub = np.where(bad, 0.0, img - bkg)
+    wcs = WCS(hdr)
+
+    def _phot(r, d):
+        x, y = wcs.all_world2pix(r, d, 0)
+        pos = np.column_stack([x, y])
+        inside = (x >= 5) & (y >= 5) & (x < img.shape[1] - 5) & (y < img.shape[0] - 5)
+        pos[~inside] = 5.0                           # placeholder; rejected below
+        flux = np.array([aperture_photometry(sub, CircularAperture(pos, r=D / 2))
+                         ["aperture_sum"].data for D in _REF_APER_DIAM])
+        nbad = aperture_photometry(bad.astype(float), CircularAperture(
+            pos, r=_REF_APER_DIAM[-1] / 2))["aperture_sum"].data
+        good = inside & (nbad == 0) & (flux > 0).all(0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return -2.5 * np.log10(flux), good
+
+    flags = np.asarray(t["FLAGS"])
+    m_irsa = np.asarray(t["MAG_APER"], float)
+    e_irsa = np.asarray(t["MAGERR_APER"], float)
+    q4 = m_irsa[:, 2] + float(hdr.get("MAGZP", np.nan))
+    st = np.where((flags == 0) & (np.asarray(t["CLASS_STAR"]) > 0.7) & (q4 > 14) & (q4 < 19))[0]
+    m_st, ok_st = _phot(np.asarray(t["ALPHAWIN_J2000"])[st], np.asarray(t["DELTAWIN_J2000"])[st])
+    st, m_st = st[ok_st], m_st[:, ok_st]
+    info["n_stars"] = len(st)
+    if len(st) < _REF_MIN_STARS:
+        logger.warning(f"{Path(refimg_path).name}: {len(st)} calibration stars (< "
+                       f"{_REF_MIN_STARS}) — injected sources keep no reference magnitude")
+        return mag, err, info
+
+    m_src, ok_src = _phot(ra, dec)
+    clean = flags == 0
+    for k, slot in enumerate(_REF_APER_SLOTS):
+        off = float(np.median(m_st[k] - m_irsa[st, slot]))
+        info["offsets"][k] = off
+        mk = m_src[k] - off
+        # IRSA's error vs magnitude (median per 0.25 mag bin of the clean sources)
+        mc, ec = m_irsa[clean, slot], e_irsa[clean, slot]
+        fin = np.isfinite(mc) & np.isfinite(ec) & (mc < 90) & (ec < 90)
+        edges = np.arange(np.floor(mc[fin].min()), np.ceil(mc[fin].max()) + 0.25, 0.25)
+        b = np.digitize(mc[fin], edges)
+        cen, med = [], []
+        for i in np.unique(b):
+            sel = b == i
+            if sel.sum() >= 3:
+                cen.append(float(np.median(mc[fin][sel])))
+                med.append(float(np.median(ec[fin][sel])))
+        mag[ok_src, slot] = mk[ok_src]
+        err[ok_src, slot] = np.interp(mk[ok_src], cen, med)
+    logger.info(f"{Path(refimg_path).name}: reference photometry of {int(ok_src.sum())}/"
+                f"{len(ra)} injected source(s); offsets vs IRSA "
+                + " ".join(f"{D:g}px {o:+.4f}" for D, o in zip(_REF_APER_DIAM, info["offsets"]))
+                + f" ({len(st)} stars)")
+    return mag, err, info
+
+
 def augment_sexcat(
     refsexcat_path: str | Path,
     transients: list[TransientSource],
@@ -313,6 +413,7 @@ def augment_sexcat(
     output_path: Optional[str | Path] = None,
     match_radius_arcsec: float = 1.0,
     footprint_filter: bool = True,
+    ref_img_path: Optional[str | Path] = None,
 ) -> Path:
     """
     Append injected transient sources to a ZTF reference catalog (refsexcat).
@@ -320,7 +421,8 @@ def augment_sexcat(
     The output is a FITS binary table that is a drop-in replacement for the
     original refsexcat.fits.  It contains:
       - All original rows, unchanged
-      - One new row per injected transient (marked only by MAG_APER = 99)
+      - One new row per injected transient, marked by CLASS_STAR = NaN, with its
+        MAG_APER measured on ref_img_path (measure_on_reference), else 99
 
     Parameters
     ----------
@@ -337,6 +439,9 @@ def augment_sexcat(
     match_radius_arcsec : float
         Sources within this radius of an existing reference source are not
         re-injected (default 1 arcsec).
+    ref_img_path : str or Path, optional
+        The quadrant's refimg.fits, on which the injected sources' reference
+        aperture magnitudes are measured. Without it they keep MAG_APER = 99.
 
     Returns
     -------
@@ -358,9 +463,10 @@ def augment_sexcat(
 
     logger.info(f"Original catalog: {len(orig_table)} sources from {refsexcat_path.name}")
 
-    # Injected sources are marked solely by their reference-magnitude sentinel
-    # (MAG_APER = 99, surfaced as MAG_4_REF > 90 in the light curves); no separate
-    # INJECTED flag column is added.
+    # Injected sources are marked solely by CLASS_STAR = NaN (CLASS_STAR_OBJ in the
+    # light curves; every IRSA row has a finite CLASS_STAR); no separate INJECTED
+    # flag column is added. MAG_APER = 99 (MAG_4_REF > 90, FLAGS bit NO_REFERENCE)
+    # only where the reference image gives no measurement.
 
     # ---- Keep only those inside this quadrant's footprint (fast; do this first so
     #      the per-source catalog cross-match below only sees the few survivors) ----
@@ -395,12 +501,22 @@ def augment_sexcat(
                            dec=np.asarray(orig_table["DELTAWIN_J2000"], float) * u.deg)
     _BLEND_ARCSEC = 3.0
 
+    # ---- Reference aperture magnitudes of the injected sources, on refimg ----
+    ref_mag = ref_err = None
+    if ref_img_path is not None and Path(ref_img_path).exists() and "MAG_APER" in orig_table.colnames:
+        try:
+            ref_mag, ref_err, _ = measure_on_reference(
+                ref_img_path, orig_table, [s.ra for s in to_inject], [s.dec for s in to_inject])
+        except Exception as exc:                     # keep the injection; no reference flux
+            logger.warning(f"{Path(ref_img_path).name}: reference photometry failed ({exc}) "
+                           f"— injected sources keep MAG_APER = 99")
+
     # ---- Build synthetic rows for injected sources ----
     # Create a template row from the original table with all columns set to
     # sensible defaults, then override the position, magnitude and flag columns.
     injected_rows = []
 
-    for src in to_inject:
+    for i_src, src in enumerate(to_inject):
         row = {}
         for col in orig_table.colnames:
             dtype = orig_table[col].dtype
@@ -419,9 +535,9 @@ def augment_sexcat(
         row["ALPHAWIN_J2000"] = src.ra
         row["DELTAWIN_J2000"] = src.dec
 
-        # Magnitude sentinel (99) is the injected-source marker: it surfaces as
-        # MAG_4_REF > 90 (FLAGS bit NO_REFERENCE) in the light curves. No injection
-        # flux is stored.
+        # Magnitude sentinel (99) where nothing was measured: it surfaces as
+        # MAG_4_REF > 90 (FLAGS bit NO_REFERENCE) in the light curves. MAG_APER is
+        # then overwritten with the reference-image measurement where one exists.
         for mc in ["MAG_BEST", "MAG_AUTO", "MAG_APER"]:
             if mc in orig_table.colnames:
                 if orig_table[mc].shape[1:]:
@@ -434,6 +550,9 @@ def augment_sexcat(
                     row[ec] = np.full(orig_table[ec].shape[1:], 99.0)
                 else:
                     row[ec] = 99.0
+        if ref_mag is not None:
+            row["MAG_APER"] = ref_mag[i_src].astype(orig_table["MAG_APER"].dtype)
+            row["MAGERR_APER"] = ref_err[i_src].astype(orig_table["MAGERR_APER"].dtype)
 
         # Reference flags: bit 0 (close neighbour) if a reference
         # source lies within _BLEND_ARCSEC, so injected sources are blend-flagged

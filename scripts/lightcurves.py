@@ -229,7 +229,8 @@ def step_lightcurves(
                 ref_cols[dst] = pd.to_numeric(ref[src], errors='coerce').values
         # 4px reference AB magnitude per source (aperture mag + reference ZP). Enables
         # a per-source measured-vs-reference calibration check from the parquet alone,
-        # and marks injected sources, which carry MAG_APER_4px = 99 (so MAG_4_REF > 90).
+        # and marks sources without a reference flux: MAG_APER_4px = 99 (MAG_4_REF > 90),
+        # injected sources that could not be measured on the reference image.
         if 'MAG_APER_4px' in ref.columns and 'MAGZP_REF' in ref.columns:
             ref_cols['MAG_4_REF'] = (
                 pd.to_numeric(ref['MAG_APER_4px'], errors='coerce').values
@@ -253,8 +254,8 @@ def step_lightcurves(
             _ra  = pd.to_numeric(ref['ALPHAWIN_J2000'], errors='coerce').values
             _dec = pd.to_numeric(ref['DELTAWIN_J2000'], errors='coerce').values
             _ok  = np.isfinite(_ra) & np.isfinite(_dec)
-            if 'MAG_APER_4px' in ref.columns:
-                _ok &= ~(pd.to_numeric(ref['MAG_APER_4px'], errors='coerce').values > 90)
+            if 'CLASS_STAR' in ref.columns:          # injected entries: CLASS_STAR NaN
+                _ok &= np.isfinite(pd.to_numeric(ref['CLASS_STAR'], errors='coerce').values)
             if _ok.any():
                 _tgt  = SkyCoord(ra=target_ra * u.deg, dec=target_dec * u.deg)
                 _cats = SkyCoord(ra=_ra[_ok] * u.deg,  dec=_dec[_ok] * u.deg)

@@ -17,7 +17,8 @@ Bits 8-15: per source, from the reference image (IRSA refsexcat FLAGS)
    512  REF_DEBLENDED     deblended in the reference (refsexcat FLAGS & 2)
                           (REF_BLEND = REF_NEIGHBOUR | REF_DEBLENDED; files written
                           before the split carry 256 for any refsexcat FLAGS != 0)
-  1024  NO_REFERENCE      no reference source (injected target): FLUX is difference flux
+  1024  NO_REFERENCE      no reference flux (injected source not measurable on the
+                          reference image, e.g. saturated): FLUX is difference flux
  32768  REF_BAD           saturated / truncated / other in the reference (refsexcat FLAGS >= 4)
 Bits 11-14: provenance / summaries
   2048  AP_UNKNOWN        aperture flags not measured for this epoch (rebuilt from an older
